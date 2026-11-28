@@ -50,7 +50,7 @@ def _scheduled(comp, key, days):
             out.append({"date": d, "utc": m["utcDate"], "venue": m.get("venue"),
                         "home_id": m["homeTeam"]["id"], "home_name": m["homeTeam"]["name"],
                         "away_id": m["awayTeam"]["id"], "away_name": m["awayTeam"]["name"]})
-    return out
+    return out[ :5]
 
 
 def _fit(comp, days):
