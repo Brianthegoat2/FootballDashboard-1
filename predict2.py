@@ -87,9 +87,9 @@ LEAGUE_DEFAULTS = {
         "half_life":  135,
         "cap":        14,
         "prior":      12,
-        "rho":        -0.08,
+        "rho":        0.0,
         "opp_adjust": True,
-        "blend":      1.0,
+        "blend":      0.25,
     },
     "CL": {
         "half_life":  300,
@@ -120,7 +120,7 @@ SEASON_WINDOWS = {
     "PD": 3,
     "PL": 2,   # provisional; rerun after tuning blend
     "BL1": 2,
-    "FL1": 1,  # provisional; rerun after tuning blend
+    "FL1": 2,  # provisional; rerun after tuning blend
     "CL": 2,
 }
 DEFAULT_SEASON_WINDOW = 1
