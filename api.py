@@ -40,7 +40,7 @@ def _use_league(comp):
 
 
 def _scheduled(comp, key, days):
-    data = model_mod.api_get(f"/competitions/{comp}/matches", {"status": "SCHEDULED,TIMED"}, key)
+    data = model_mod.api_get(f"/competitions/{comp}/matches", {"status": "SCHEDULED,TIMED,IN_PLAY,PAUSED"}, key)
     today = dt.date.today()
     limit = today + dt.timedelta(days=days)
     out = []
@@ -51,7 +51,7 @@ def _scheduled(comp, key, days):
                         "home_id": m["homeTeam"]["id"], "home_name": m["homeTeam"]["name"],
                         "away_id": m["awayTeam"]["id"], "away_name": m["awayTeam"]["name"]})
     out.sort(key=lambda f: f["utc"])
-    return out[:5]
+    return out[:7]
 
 
 def _fit(comp, days):
