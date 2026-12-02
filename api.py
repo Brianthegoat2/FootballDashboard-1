@@ -220,33 +220,34 @@ def _recent_results(comp, days, limit, with_predictions=True):
 
             actual = model_mod.actual_outcomes({"hg": h_score, "ag": a_score})
 
-            p_h = markets["home"]["prob"]
-            p_d = markets["draw"]["prob"]
-            p_a = markets["away"]["prob"]
             home_name = match.get("home", {}).get("name", "Home")
             away_name = match.get("away", {}).get("name", "Away")
 
-            if p_h >= p_d and p_h >= p_a:
-                pick_code = "home"
-                pick_label = f"{home_name} Win"
-                pick_prob = p_h
-                pick_odds = markets["home"]["fair_odds"]
-            elif p_a >= p_d and p_a >= p_h:
-                pick_code = "away"
-                pick_label = f"{away_name} Win"
-                pick_prob = p_a
-                pick_odds = markets["away"]["fair_odds"]
-            else:
-                pick_code = "draw"
-                pick_label = "Draw"
-                pick_prob = p_d
-                pick_odds = markets["draw"]["fair_odds"]
+            market_labels = {
+                "home": f"{home_name} Win",
+                "away": f"{away_name} Win",
+                "draw": "Draw",
+                "over15": "Over 1.5 Goals",
+                "over25": "Over 2.5 Goals",
+                "under35": "Under 3.5 Goals",
+                "under45": "Under 4.5 Goals",
+                "btts": "Both Teams To Score",
+            }
+
+            # Select the market with the highest probability across all markets
+            flagged, _ = model_mod.load_warnings(comp)
+            eligible = [k for k in MARKETS if k not in flagged] or list(MARKETS)
+            pick_code = max(eligible, key=lambda k: markets[k]["prob"])
+            pick_label = market_labels.get(pick_code, pick_code)
+            pick_prob = markets[pick_code]["prob"]
+            pick_odds = markets[pick_code]["fair_odds"]
 
             is_hit = bool(actual[pick_code])
             if is_hit:
                 hits_count += 1
 
-            is_safe = pick_prob >= 0.60
+            # 85%+ safe pick threshold matching your dashboard
+            is_safe = pick_prob >= 0.85
             if is_safe:
                 safe_total += 1
                 if is_hit:
@@ -256,7 +257,7 @@ def _recent_results(comp, days, limit, with_predictions=True):
                 "verdict": "HIT" if is_hit else "MISS",
                 "hit": is_hit,
                 "pick": {
-                    "market": "1X2",
+                    "market": pick_code,
                     "code": pick_code,
                     "label": pick_label,
                     "prob": round(pick_prob * 100, 1),
