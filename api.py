@@ -52,7 +52,7 @@ def _scheduled(comp, key, days):
                         "home_id": m["homeTeam"]["id"], "home_name": m["homeTeam"]["name"],
                         "away_id": m["awayTeam"]["id"], "away_name": m["awayTeam"]["name"]})
     out.sort(key=lambda f: f["utc"])
-    return out[:7]
+    return out[:8]
 
 
 def _fit(comp, days):
