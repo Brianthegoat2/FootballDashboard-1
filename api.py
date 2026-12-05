@@ -123,10 +123,25 @@ def _select_top_pick(markets: Dict[str, Any], flagged: set, home_name: str, away
 
 @app.get("/predictions/upcoming")
 def upcoming(
-    league: str = Query(..., description="League code e.g. PL, PD, SA, BL1, FL1, DED, ELC"),
+    competition: Optional[str] = Query(None),
+    league: Optional[str] = Query(None),
+    days: int = Query(7),
     auth: bool = Security(_auth),
 ):
-    cache_key = f"upcoming_{league}"
+    comp = (competition or league or "").strip().upper()
+    if not comp:
+        raise HTTPException(status_code=422, detail="Missing league or competition")
+    cache_key = f"upcoming_{comp}"
+    now = time.time()
+    if cache_key in _CACHE:
+        entry, ts = _CACHE[cache_key]
+        if now - ts < CACHE_TTL:
+            return entry
+
+    train = model_mod.load_training_data(comp)
+    fitted = model_mod.fit_model(train)
+    matches = _fetch_fixtures(comp, status="SCHEDULED,TIMED,IN_PLAY,PAUSED")
+
     now = time.time()
     if cache_key in _CACHE:
         entry, ts = _CACHE[cache_key]
