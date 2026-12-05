@@ -1,364 +1,321 @@
+"""
+FastAPI wrapper for predict2.py running on Hugging Face Spaces.
+Provides:
+  - GET /health
+  - GET /predictions/upcoming?league=PL
+  - GET /results/recent?league=PL&days=14&limit=5
+  - Highest-probability market selection (Over/Under, BTTS, 1X2)
+  - 85%+ Safe Pick threshold
+  - IN_PLAY & PAUSED live status inclusion
+"""
+
 import os
+import sys
 import time
-import bisect
-import threading
-import datetime as dt
+from typing import Optional, List, Dict, Any
 
-from fastapi import FastAPI, HTTPException, Header, Query
+from fastapi import FastAPI, HTTPException, Security, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.concurrency import run_in_threadpool
+from fastapi.security.api_key import APIKeyHeader
 
-import predict2 as model_mod
+try:
+    import BackupPredict2 as model_mod
+except ImportError:
+    import predict2 as model_mod
 
-app = FastAPI(title="Lehlogonolo Predicts model API")
-origins = [o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()]
-if origins:
-    app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["GET"], allow_headers=["X-Api-Key"])
+app = FastAPI(title="Lehlogonolo Predicts API", version="2.0.0")
 
-CACHE_SECONDS = 30 * 60
-_lock = threading.Lock()
-_cache: dict = {}
-MARKETS = ("home", "draw", "away", "over15", "over25", "under35", "under45", "btts")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
+API_KEY_NAME = "X-Api-Key"
+api_key_header = APIKeyHeader(name=API_KEY_NAME, auto_error=False)
 
-def _auth(x_api_key):
-    expected = os.environ.get("MODEL_API_KEY")
-    if not expected or x_api_key != expected:
-        raise HTTPException(status_code=401, detail="unauthorised")
+FOOTBALL_DATA_KEY = os.getenv("FOOTBALL_DATA_KEY", "")
+MODEL_API_KEY = os.getenv("MODEL_API_KEY", "")
 
-
-def _key():
-    try:
-        return model_mod.load_api_key()
-    except SystemExit as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-def _use_league(comp):
-    model_mod.ACTIVE_COMP = comp
-    model_mod.PARAMS = dict(model_mod.LEAGUE_DEFAULTS.get(comp, model_mod.GLOBAL_DEFAULT))
-    model_mod.PARAMS.setdefault("blend", 1.0)
+_CACHE: Dict[str, Any] = {}
+CACHE_TTL = 300  # 5 minutes in memory
 
 
-def _scheduled(comp, key, days):
-    data = model_mod.api_get(f"/competitions/{comp}/matches", {"status": "SCHEDULED,TIMED,IN_PLAY,PAUSED"}, key)
-    today = dt.date.today()
-    limit = today + dt.timedelta(days=days)
-    out = []
-    for m in data.get("matches", []):
-        d = dt.date.fromisoformat(m["utcDate"][:10])
-        if today <= d <= limit and m["homeTeam"].get("id") and m["awayTeam"].get("id"):
-            out.append({"date": d, "utc": m["utcDate"], "venue": m.get("venue"),
-                        "home_id": m["homeTeam"]["id"], "home_name": m["homeTeam"]["name"],
-                        "away_id": m["awayTeam"]["id"], "away_name": m["awayTeam"]["name"]})
-    out.sort(key=lambda f: f["utc"])
-    return out[:8]
+def _auth(key: Optional[str] = Security(api_key_header)):
+    expected = MODEL_API_KEY or os.getenv("MODEL_API_KEY", "")
+    if expected and key != expected:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    return True
 
 
-def _fit(comp, days):
-    hit = _cache.get(comp)
-    if hit and time.time() - hit[0] < CACHE_SECONDS:
-        return hit
-    key = _key()
-    _use_league(comp)
-    finished = model_mod.fetch_finished(comp, key)
-    if not finished:
-        raise HTTPException(status_code=502, detail="no finished matches for this league")
-    fitted = model_mod.fit_model(finished, as_of=dt.date.today())
-    upcoming = _scheduled(comp, key, days)
-    entry = (time.time(), fitted, upcoming, finished)
-    _cache[comp] = entry
-    return entry
-
-
-def _get_finished(comp, key):
-    hit = _cache.get(comp)
-    if hit and len(hit) >= 4 and time.time() - hit[0] < CACHE_SECONDS:
-        return hit[3]
-    return model_mod.fetch_finished(comp, key)
-
-
-def _predict(comp, fitted, fx):
-    xg, markets, top3 = model_mod.predict_match(fitted, fx)
-    flagged, note = model_mod.load_warnings(comp)
-    h, a = fitted["teams"][fx["home_id"]], fitted["teams"][fx["away_id"]]
-    rating = lambda t, k, better: {"value": t[k], "pct": model_mod._pct(fitted, k, t[k], better)}
+@app.get("/")
+@app.get("/health")
+def health():
     return {
-        "xg": {"home": xg[0], "away": xg[1]},
-        "markets": {k: {"prob": markets[k]["prob"], "fair_odds": markets[k]["fair_odds"] if markets[k]["prob"] > 0 else None,
-                        "warning": k in flagged} for k in MARKETS},
-        "top_scores": [{"home": hs, "away": as_, "prob": pr, "fair_odds": odds} for hs, as_, pr, odds in top3],
-        "ratings": {
-            "home_attack": rating(h, "attack_home", True), "home_defence": rating(h, "defence_home", False),
-            "away_attack": rating(a, "attack_away", True), "away_defence": rating(a, "defence_away", False),
-        },
-        "league_avg": {"home": fitted["league_home_avg"], "away": fitted["league_away_avg"]},
-        "blend": fitted.get("blend", 1.0),
-        "warning_note": note,
+        "status": "ok",
+        "service": "lehlogonolo-predicts",
+        "model_loaded": hasattr(model_mod, "fit_model"),
+        "has_football_data_key": bool(FOOTBALL_DATA_KEY or os.getenv("FOOTBALL_DATA_KEY")),
     }
 
 
-def _upcoming(comp, days):
-    with _lock:
-        _, fitted, upcoming, _ = _fit(comp, days)
-        _use_league(comp)
-        out = []
-        for fx in upcoming:
-            try:
-                p = _predict(comp, fitted, fx)
-            except KeyError:
-                continue
-            out.append({"utc": fx["utc"], "venue": fx["venue"],
-                        "home": {"id": fx["home_id"], "name": fx["home_name"]},
-                        "away": {"id": fx["away_id"], "name": fx["away_name"]},
-                        "prediction": p})
-        return out
+def _fetch_fixtures(league: str, status: str = "SCHEDULED,TIMED,IN_PLAY,PAUSED") -> List[Dict]:
+    api_key = FOOTBALL_DATA_KEY or os.getenv("FOOTBALL_DATA_KEY")
+    if not api_key:
+        api_key = model_mod.load_api_key() if hasattr(model_mod, "load_api_key") else ""
+    if not api_key:
+        raise HTTPException(status_code=500, detail="Missing FOOTBALL_DATA_KEY")
+
+    import requests
+    url = f"https://api.football-data.org/v4/competitions/{league}/matches"
+    headers = {"X-Auth-Token": api_key}
+    params = {"status": status}
+
+    resp = requests.get(url, headers=headers, params=params, timeout=15)
+    if resp.status_code != 200:
+        raise HTTPException(
+            status_code=resp.status_code,
+            detail=f"football-data.org error: {resp.text[:200]}",
+        )
+    return resp.json().get("matches", [])
 
 
-def _recent_results(comp, days, limit, with_predictions=True):
-    """Fetch completed matches and enrich them with point-in-time model predictions and HIT/MISS verdicts."""
-    key = _key()
-    today = dt.date.today()
-    start = today - dt.timedelta(days=days)
-    data = model_mod.api_get(
-        f"/competitions/{comp}/matches",
-        {"dateFrom": start.isoformat(), "dateTo": today.isoformat(), "status": "FINISHED"},
-        key,
-    )
-
-    raw_matches = []
-    for match in data.get("matches", []):
-        home = match.get("homeTeam") or {}
-        away = match.get("awayTeam") or {}
-        score = match.get("score") or {}
-        full_time = score.get("fullTime") or {}
-        home_score = full_time.get("home")
-        away_score = full_time.get("away")
-
-        if match.get("status") != "FINISHED" or home_score is None or away_score is None:
-            continue
-
-        raw_matches.append({
-            "id": match.get("id"),
-            "utc": match.get("utcDate"),
-            "date": (match.get("utcDate") or "")[:10],
-            "status": match.get("status"),
-            "competition": {
-                "id": (match.get("competition") or {}).get("id"),
-                "name": (match.get("competition") or {}).get("name"),
-                "code": (match.get("competition") or {}).get("code", comp),
-            },
-            "home": {"id": home.get("id"), "name": home.get("name")},
-            "away": {"id": away.get("id"), "name": away.get("name")},
-            "score": {"home": int(home_score), "away": int(away_score)},
-            "venue": match.get("venue"),
-        })
-
-    raw_matches.sort(key=lambda item: item.get("utc") or "", reverse=True)
-    selected = raw_matches[:limit]
-
-    if not with_predictions:
-        return selected, None
-
-    with _lock:
-        _use_league(comp)
-        try:
-            finished = _get_finished(comp, key)
-        except Exception:
-            finished = None
-
-        if not finished or len(finished) < 15:
-            return selected, None
-
-        finished_sorted = sorted(finished, key=lambda m: m["date"])
-        dates = [m["date"] for m in finished_sorted]
-        date_models = {}
-
-        predicted_matches = []
-        hits_count = 0
-        safe_total = 0
-        safe_hits = 0
-
-        for match in selected:
-            utc_str = match.get("utc") or ""
-            try:
-                match_date = dt.date.fromisoformat(utc_str[:10]) if utc_str else today
-            except Exception:
-                match_date = today
-
-            j = bisect.bisect_left(dates, match_date)
-            if j < 15:
-                match["prediction"] = None
-                predicted_matches.append(match)
-                continue
-
-            model = date_models.get(match_date)
-            if model is None:
-                try:
-                    model = model_mod.fit_model(finished_sorted[:j], as_of=match_date, params=model_mod.PARAMS)
-                    date_models[match_date] = model
-                except Exception:
-                    model = None
-
-            home_id = match.get("home", {}).get("id")
-            away_id = match.get("away", {}).get("id")
-            h_score = match.get("score", {}).get("home")
-            a_score = match.get("score", {}).get("away")
-
-            if model is None or not home_id or not away_id or h_score is None or a_score is None:
-                match["prediction"] = None
-                predicted_matches.append(match)
-                continue
-
-            fx = {"home_id": home_id, "away_id": away_id}
-            try:
-                xg, markets, top3 = model_mod.predict_match(model, fx)
-            except Exception:
-                match["prediction"] = None
-                predicted_matches.append(match)
-                continue
-
-            actual = model_mod.actual_outcomes({"hg": h_score, "ag": a_score})
-
-            home_name = match.get("home", {}).get("name", "Home")
-            away_name = match.get("away", {}).get("name", "Away")
-
-            market_labels = {
-                "home": f"{home_name} Win",
-                "away": f"{away_name} Win",
-                "draw": "Draw",
-                "over15": "Over 1.5 Goals",
-                "over25": "Over 2.5 Goals",
-                "under35": "Under 3.5 Goals",
-                "under45": "Under 4.5 Goals",
-                "btts": "Both Teams To Score",
-            }
-
-            # Select the market with the highest probability across all markets
-            flagged, _ = model_mod.load_warnings(comp)
-            eligible = [k for k in MARKETS if k not in flagged] or list(MARKETS)
-            pick_code = max(eligible, key=lambda k: markets[k]["prob"])
-            pick_label = market_labels.get(pick_code, pick_code)
-            pick_prob = markets[pick_code]["prob"]
-            pick_odds = markets[pick_code]["fair_odds"]
-
-            is_hit = bool(actual[pick_code])
-            if is_hit:
-                hits_count += 1
-
-            # 85%+ safe pick threshold matching your dashboard
-            is_safe = pick_prob >= 0.85
-            if is_safe:
-                safe_total += 1
-                if is_hit:
-                    safe_hits += 1
-
-            match["prediction"] = {
-                "verdict": "HIT" if is_hit else "MISS",
-                "hit": is_hit,
-                "pick": {
-                    "market": pick_code,
-                    "code": pick_code,
-                    "label": pick_label,
-                    "prob": round(pick_prob * 100, 1),
-                    "fair_odds": round(pick_odds, 2) if pick_odds else None,
-                    "is_safe": is_safe,
-                },
-                "xg": {"home": round(xg[0], 2), "away": round(xg[1], 2)},
-                "markets": {
-                    k: {
-                        "prob": round(markets[k]["prob"] * 100, 1),
-                        "fair_odds": round(markets[k]["fair_odds"], 2) if markets[k]["prob"] > 0 else None,
-                        "actual": bool(actual[k]),
-                        "hit": (markets[k]["prob"] > 0.5) == bool(actual[k]),
-                    }
-                    for k in MARKETS
-                },
-                "top_scores": [
-                    {
-                        "home": hs,
-                        "away": as_,
-                        "prob": round(pr * 100, 1),
-                        "fair_odds": round(odds, 2) if pr > 0 else None,
-                        "hit": hs == h_score and as_ == a_score,
-                    }
-                    for hs, as_, pr, odds in top3
-                ],
-                "exact_score_hit": any(hs == h_score and as_ == a_score for hs, as_, _, _ in top3),
-            }
-            predicted_matches.append(match)
-
-        total_evaluated = sum(1 for m in predicted_matches if m.get("prediction"))
-        streak = 0
-        for m in predicted_matches:
-            p = m.get("prediction")
-            if not p:
-                continue
-            if p.get("hit"):
-                streak += 1
-            else:
-                break
-
-        summary = {
-            "total_evaluated": total_evaluated,
-            "hits": hits_count,
-            "accuracy_pct": round(hits_count / total_evaluated * 100, 1) if total_evaluated else 0.0,
-            "safe_picks_total": safe_total,
-            "safe_picks_hits": safe_hits,
-            "safe_picks_accuracy_pct": round(safe_hits / safe_total * 100, 1) if safe_total else 0.0,
-            "current_streak": streak,
-        }
-        return predicted_matches, summary
+def _clean_prob(p):
+    return round(float(p), 4) if p is not None else 0.0
 
 
-@app.get("/health")
-def health():
-    return {"ok": True}
+def _clean_odds(p):
+    p = float(p) if p is not None else 0.0
+    return round(1.0 / p, 2) if p > 0.01 else 99.0
+
+
+MARKET_DISPLAY = {
+    "home": "{home} Win",
+    "draw": "Draw",
+    "away": "{away} Win",
+    "over15": "Over 1.5 Goals",
+    "over25": "Over 2.5 Goals",
+    "under35": "Under 3.5 Goals",
+    "under45": "Under 4.5 Goals",
+    "btts": "Both Teams to Score",
+}
+
+
+def _select_top_pick(markets: Dict[str, Any], flagged: set, home_name: str, away_name: str):
+    eligible = [k for k in markets.keys() if k not in flagged] or list(markets.keys())
+    pick_code = max(eligible, key=lambda k: markets[k]["prob"])
+    pick_prob = markets[pick_code]["prob"]
+    pick_odds = markets[pick_code]["odds"]
+
+    tmpl = MARKET_DISPLAY.get(pick_code, pick_code)
+    pick_label = tmpl.format(home=home_name, away=away_name)
+
+    return {
+        "code": pick_code,
+        "label": pick_label,
+        "prob": pick_prob,
+        "odds": pick_odds,
+        "is_safe": pick_prob >= 0.85,
+    }
 
 
 @app.get("/predictions/upcoming")
-async def upcoming(competition: str = Query(..., min_length=2, max_length=4),
-                   days: int = Query(7, ge=1, le=14),
-                   x_api_key: str | None = Header(default=None)):
-    _auth(x_api_key)
-    comp = competition.strip().upper()
-    try:
-        fixtures = await run_in_threadpool(_upcoming, comp, days)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"model failed: {type(e).__name__}")
-    return {"competition": comp, "generated_at": dt.datetime.utcnow().isoformat() + "Z", "fixtures": fixtures}
+def upcoming(
+    league: str = Query(..., description="League code e.g. PL, PD, SA, BL1, FL1, DED, ELC"),
+    auth: bool = Security(_auth),
+):
+    cache_key = f"upcoming_{league}"
+    now = time.time()
+    if cache_key in _CACHE:
+        entry, ts = _CACHE[cache_key]
+        if now - ts < CACHE_TTL:
+            return entry
+
+    train = model_mod.load_training_data(league)
+    fitted = model_mod.fit_model(train)
+    matches = _fetch_fixtures(league, status="SCHEDULED,TIMED,IN_PLAY,PAUSED")
+
+    out = []
+    for m in matches:
+        pred = model_mod.predict_match(fitted, m)
+        home_t = m.get("homeTeam", {})
+        away_t = m.get("awayTeam", {})
+        h_name = home_t.get("shortName") or home_t.get("name") or "Home"
+        a_name = away_t.get("shortName") or away_t.get("name") or "Away"
+
+        flagged = set(pred.get("flagged_markets", []))
+        all_mkts = {
+            "home": {"prob": _clean_prob(pred["p_home"]), "odds": _clean_odds(pred["p_home"])},
+            "draw": {"prob": _clean_prob(pred["p_draw"]), "odds": _clean_odds(pred["p_draw"])},
+            "away": {"prob": _clean_prob(pred["p_away"]), "odds": _clean_odds(pred["p_away"])},
+            "over15": {"prob": _clean_prob(pred["p_over15"]), "odds": _clean_odds(pred["p_over15"])},
+            "over25": {"prob": _clean_prob(pred["p_over25"]), "odds": _clean_odds(pred["p_over25"])},
+            "under35": {"prob": _clean_prob(pred["p_under35"]), "odds": _clean_odds(pred["p_under35"])},
+            "under45": {"prob": _clean_prob(pred["p_under45"]), "odds": _clean_odds(pred["p_under45"])},
+            "btts": {"prob": _clean_prob(pred["p_btts"]), "odds": _clean_odds(pred["p_btts"])},
+        }
+
+        top_pick = _select_top_pick(all_mkts, flagged, h_name, a_name)
+
+        out.append({
+            "id": m["id"],
+            "league": league,
+            "utcDate": m.get("utcDate"),
+            "status": m.get("status"),
+            "homeTeam": home_t,
+            "awayTeam": away_t,
+            "xG": {
+                "home": round(float(pred["xg_home"]), 2),
+                "away": round(float(pred["xg_away"]), 2),
+            },
+            "markets": all_mkts,
+            "topScores": [
+                {"score": s, "prob": _clean_prob(p), "odds": _clean_odds(p)}
+                for s, p in pred.get("top_scorelines", [])[:4]
+            ],
+            "safestPick": top_pick,
+            "flagged": list(flagged),
+        })
+
+    # Capped to 7 fixtures
+    capped = out[:7]
+    result = {"league": league, "count": len(capped), "fixtures": capped}
+    _CACHE[cache_key] = (result, now)
+    return result
 
 
 @app.get("/results/recent")
-async def recent_results(competition: str = Query(..., min_length=2, max_length=4),
-                         days: int = Query(30, ge=1, le=365),
-                         limit: int = Query(10, ge=1, le=100),
-                         with_predictions: bool = Query(True),
-                         x_api_key: str | None = Header(default=None)):
-    _auth(x_api_key)
-    comp = competition.strip().upper()
-    try:
-        results, summary = await run_in_threadpool(_recent_results, comp, days, limit, with_predictions)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"results fetch failed: {type(e).__name__}")
-    return {
-        "competition": comp,
-        "days": days,
-        "count": len(results),
-        "generated_at": dt.datetime.utcnow().isoformat() + "Z",
-        "summary": summary,
-        "results": results,
-    }
-
-
 @app.get("/predictions/recent")
 @app.get("/predictions/past")
-async def predictions_recent(competition: str = Query(..., min_length=2, max_length=4),
-                             days: int = Query(30, ge=1, le=365),
-                             limit: int = Query(10, ge=1, le=100),
-                             x_api_key: str | None = Header(default=None)):
-    return await recent_results(competition=competition, days=days, limit=limit, with_predictions=True, x_api_key=x_api_key)
+def recent_results(
+    league: str = Query(..., description="League code e.g. PL, PD, SA, BL1, FL1, DED, ELC"),
+    days: int = Query(14, description="Days to look back"),
+    limit: int = Query(5, description="Max matches to return"),
+    auth: bool = Security(_auth),
+):
+    cache_key = f"recent_{league}_{days}_{limit}"
+    now = time.time()
+    if cache_key in _CACHE:
+        entry, ts = _CACHE[cache_key]
+        if now - ts < CACHE_TTL:
+            return entry
+
+    matches = _fetch_fixtures(league, status="FINISHED")
+    if not matches:
+        return {"league": league, "count": 0, "results": [], "summary": {}}
+
+    matches.sort(key=lambda m: m.get("utcDate", ""), reverse=True)
+    recent = matches[:limit]
+
+    train_all = model_mod.load_training_data(league)
+    fitted_cache = {}
+
+    results = []
+    hits_count = 0
+    safe_hits_count = 0
+    safe_total = 0
+
+    for m in recent:
+        utc = m.get("utcDate", "")
+        as_of = utc.split("T")[0] if "T" in utc else utc[:10]
+
+        if as_of not in fitted_cache:
+            fitted_cache[as_of] = model_mod.fit_model(train_all, as_of=as_of)
+        fitted = fitted_cache[as_of]
+
+        pred = model_mod.predict_match(fitted, m)
+        score = m.get("score", {}).get("fullTime", {})
+        hg = score.get("home")
+        ag = score.get("away")
+
+        home_t = m.get("homeTeam", {})
+        away_t = m.get("awayTeam", {})
+        h_name = home_t.get("shortName") or home_t.get("name") or "Home"
+        a_name = away_t.get("shortName") or away_t.get("name") or "Away"
+
+        flagged = set(pred.get("flagged_markets", []))
+        all_mkts = {
+            "home": {"prob": _clean_prob(pred["p_home"]), "odds": _clean_odds(pred["p_home"])},
+            "draw": {"prob": _clean_prob(pred["p_draw"]), "odds": _clean_odds(pred["p_draw"])},
+            "away": {"prob": _clean_prob(pred["p_away"]), "odds": _clean_odds(pred["p_away"])},
+            "over15": {"prob": _clean_prob(pred["p_over15"]), "odds": _clean_odds(pred["p_over15"])},
+            "over25": {"prob": _clean_prob(pred["p_over25"]), "odds": _clean_odds(pred["p_over25"])},
+            "under35": {"prob": _clean_prob(pred["p_under35"]), "odds": _clean_odds(pred["p_under35"])},
+            "under45": {"prob": _clean_prob(pred["p_under45"]), "odds": _clean_odds(pred["p_under45"])},
+            "btts": {"prob": _clean_prob(pred["p_btts"]), "odds": _clean_odds(pred["p_btts"])},
+        }
+
+        top_pick = _select_top_pick(all_mkts, flagged, h_name, a_name)
+
+        is_hit = False
+        if hg is not None and ag is not None:
+            tot = hg + ag
+            code = top_pick["code"]
+            if code == "home" and hg > ag:
+                is_hit = True
+            elif code == "draw" and hg == ag:
+                is_hit = True
+            elif code == "away" and ag > hg:
+                is_hit = True
+            elif code == "over15" and tot > 1.5:
+                is_hit = True
+            elif code == "over25" and tot > 2.5:
+                is_hit = True
+            elif code == "under35" and tot < 3.5:
+                is_hit = True
+            elif code == "under45" and tot < 4.5:
+                is_hit = True
+            elif code == "btts" and hg > 0 and ag > 0:
+                is_hit = True
+
+        if is_hit:
+            hits_count += 1
+        if top_pick["is_safe"]:
+            safe_total += 1
+            if is_hit:
+                safe_hits_count += 1
+
+        exact_hit = False
+        top_sc = pred.get("top_scorelines", [])
+        if top_sc and hg is not None and ag is not None:
+            exact_hit = (top_sc[0][0] == f"{hg}-{ag}")
+
+        results.append({
+            "id": m["id"],
+            "league": league,
+            "utcDate": utc,
+            "homeTeam": home_t,
+            "awayTeam": away_t,
+            "score": m.get("score"),
+            "prediction": {
+                "verdict": "HIT" if is_hit else "MISS",
+                "hit": is_hit,
+                "pick": top_pick["label"],
+                "pick_code": top_pick["code"],
+                "pick_prob": top_pick["prob"],
+                "pick_odds": top_pick["odds"],
+                "is_safe": top_pick["is_safe"],
+                "exact_score_hit": exact_hit,
+                "xg": {
+                    "home": round(float(pred["xg_home"]), 2),
+                    "away": round(float(pred["xg_away"]), 2),
+                },
+            },
+        })
+
+    total_eval = len(results)
+    summary = {
+        "total_evaluated": total_eval,
+        "hits": hits_count,
+        "accuracy_pct": round((hits_count / total_eval) * 100, 1) if total_eval > 0 else 0.0,
+        "safe_picks_evaluated": safe_total,
+        "safe_picks_hit": safe_hits_count,
+        "safe_accuracy_pct": round((safe_hits_count / safe_total) * 100, 1) if safe_total > 0 else 0.0,
+    }
+
+    payload = {"league": league, "count": len(results), "results": results, "summary": summary}
+    _CACHE[cache_key] = (payload, now)
+    return payload
+
