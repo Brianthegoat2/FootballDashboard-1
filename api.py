@@ -69,7 +69,7 @@ def _scheduled(comp, key, days):
                 "away_id": m["awayTeam"]["id"],
                 "away_name": m["awayTeam"]["name"],
             })
-    return out
+    return out[ :9]
 
 
 def _fit(comp, days):
