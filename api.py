@@ -69,7 +69,7 @@ def _scheduled(comp, key, days):
                 "away_id": m["awayTeam"]["id"],
                 "away_name": m["awayTeam"]["name"],
             })
-    return out[ :9]
+    return out
 
 
 def _fit(comp, days):
@@ -134,7 +134,7 @@ def _upcoming(comp, days):
                 "away": {"id": fx["away_id"], "name": fx["away_name"]},
                 "prediction": p,
             })
-        return out[:7]
+        return out[:9]
 
 
 def _recent(comp, days, limit):
